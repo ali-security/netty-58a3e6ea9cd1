@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test classes to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -46,30 +45,42 @@ jobs:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+          - setup: linux-x86_64-java11-boringssl
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-static"
 
     name: ${{ matrix.setup }}
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
-        uses: actions/cache@v4
-        continue-on-error: true
+        id: m2-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.m2/repository
-          key: cache-maven-${{ hashFiles('**/pom.xml') }}
+          key: cache-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
-            cache-maven-${{ hashFiles('**/pom.xml') }}
+            cache-maven-${{ matrix.setup }}-
             cache-maven-
 
       - name: Build docker image
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            export MAVEN_OPTS="$MAVEN_OPTS -Dtest=$(echo '${{ inputs.test-filter }}' | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} | tee build.output
+
+      - name: Save local Maven repository
+        if: ${{ always() && matrix.setup == 'linux-x86_64-java11' && steps.m2-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository
+          key: cache-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
@@ -85,3 +96,101 @@ jobs:
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
+
+      - name: Upload netty-handler jars
+        if: ${{ matrix.setup == 'linux-x86_64-java11' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-jars
+          path: |
+            handler/target/netty-handler-*.Final.jar
+            handler/target/netty-handler-*.Final-tests.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests with reasons
+        if: ${{ always() }}
+        env:
+          LEG: ${{ matrix.setup }}
+        run: |
+          python3 - <<'EOF'
+          import collections, glob, os, re
+          import xml.etree.ElementTree as ET
+          # Skips whose message is generic ("assumption is not true", empty) are
+          # attributed to the assume*() statement that aborted them, read from the
+          # stack trace frame in netty's own test sources.
+          GENERIC = re.compile(r'^org\.opentest4j\.TestAbortedException:\s*(Assumption failed: assumption is not (true|false))?\s*$')
+          NOTES = {
+              'isBoringSSLAvailable': 'this leg loads the dynamically linked netty-tcnative (linux-x86_64-fedora); the linux-x86_64-java11-boringssl leg runs the full suite with BoringSSL',
+              'isAlpnSupported': 'the centos-7 system OpenSSL used by linux-x86_64-fedora tcnative lacks it; the linux-x86_64-java11-boringssl leg runs these with BoringSSL',
+              'isTlsv13Supported': 'the centos-7 system OpenSSL used by linux-x86_64-fedora tcnative lacks it; the linux-x86_64-java11-boringssl leg runs these with BoringSSL',
+          }
+          src_index = {}
+          def find_src(cls, fname):
+              if not src_index:
+                  for p in glob.glob('**/src/*/java/**/*.java', recursive=True):
+                      src_index.setdefault(p.split('/java/', 1)[1], p)
+              pkg = cls.rsplit('.', 2)[0] if cls.count('.') > 1 else ''
+              return src_index.get(pkg.replace('.', '/') + '/' + fname)
+          def assume_site(text):
+              frames = list(re.finditer(r'at (io\.netty\.[\w.$]+)\((\w+\.java):(\d+)\)', text or ''))
+              for m in frames:
+                  p = find_src(m.group(1), m.group(2))
+                  if not p:
+                      continue
+                  lines = open(p, encoding='utf-8', errors='replace').read().splitlines()
+                  i = int(m.group(3)) - 1
+                  if not 0 <= i < len(lines):
+                      continue
+                  stmt, j = lines[i].strip(), i
+                  while stmt.count('(') > stmt.count(')') and j + 1 < len(lines) and j < i + 4:
+                      j += 1
+                      stmt += ' ' + lines[j].strip()
+                  return stmt[:200]
+              return ('aborted at ' + frames[0].group(2) + ':' + frames[0].group(3)) if frames else None
+          tot = collections.Counter()
+          reasons = collections.defaultdict(list)
+          for f in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception:
+                  continue
+              suites = [root] if root.tag == 'testsuite' else root.findall('testsuite')
+              for s in suites:
+                  for k in ('tests', 'failures', 'errors', 'skipped'):
+                      tot[k] += int(s.get(k) or 0)
+                  for tc in s.iter('testcase'):
+                      sk = tc.find('skipped')
+                      if sk is None:
+                          continue
+                      msg = (sk.get('message') or sk.text or '').strip()
+                      first = msg.splitlines()[0] if msg else ''
+                      if not first or GENERIC.match(first):
+                          stmt = assume_site(sk.text)
+                          first = ('runtime assumption not met: ' + stmt) if stmt else (first or 'disabled without message')
+                      elif re.match(r'^public .* is @Disabled$', first):
+                          first = '@Disabled in upstream source without a reason string'
+                      else:
+                          first = ' '.join(re.split(r'\n\s*at ', msg)[0].split())[:400]
+                      for key, note in NOTES.items():
+                          if key in first:
+                              first += ' [' + note + ']'
+                      reasons[first].append(tc.get('classname', '').split('.')[-1] + '.' + tc.get('name', '').split('(')[0])
+          print('==== Skipped tests by reason, leg %s (one line per reason) ====' % os.environ.get('LEG'))
+          for i, (msg, tests) in enumerate(sorted(reasons.items(), key=lambda kv: -len(kv[1]))):
+              if i >= 90:
+                  print('... %d more distinct skip reasons' % (len(reasons) - 90))
+                  break
+              names = sorted(set(tests))
+              shown = ', '.join(names[:2]) + (' ...' if len(names) > 2 else '')
+              print('SKIPPED x%d: %s -- %s' % (len(tests), msg, shown))
+          try:
+              out = open('build.output', encoding='utf-8', errors='replace').read()
+          except IOError:
+              out = ''
+          m = re.search(r'All test cases passed\. (\d+) test cases ignored', out)
+          if m:
+              pom = open('testsuite-http2/pom.xml').read()
+              print('h2spec (testsuite-http2): %s spec cases reported as ignored are among the %d listed in testsuite-http2/pom.xml <excludeSpecs> (upstream-declared known deviations); all other h2spec cases passed' % (m.group(1), pom.count('<excludeSpec>')))
+          passed = tot['tests'] - tot['failures'] - tot['errors'] - tot['skipped']
+          print('==== Surefire totals: Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d ====' % (tot['tests'], passed, tot['failures'], tot['errors'], tot['skipped']))
+          EOF

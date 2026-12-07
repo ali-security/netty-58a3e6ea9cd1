@@ -29,6 +29,7 @@ import org.bouncycastle.cert.ocsp.RespID;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -47,6 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class OcspClientTest extends AbstractOcspTest {
 
+    @Disabled("Queries live OCSP responders over the internet: netty.io's Let's Encrypt certificate no longer carries an OCSP URL and ocsp.apple.com intermittently fails DNS resolution on CI runners")
     @ParameterizedTest
     @ValueSource(strings = {"https://netty.io", "https://apple.com"})
     void simpleOcspQueryTest(String urlString) throws IOException, ExecutionException, InterruptedException {
